@@ -126,3 +126,70 @@ func TestDBSessionsAndQueue(t *testing.T) {
 		t.Fatalf("expected last update id 1001, got %d", lastID)
 	}
 }
+
+
+func TestAllowlistAndChatQueue(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := Open(filepath.Join(tempDir, "allow_test.db"))
+	if err != nil {
+		t.Fatalf("failed opening db: %v", err)
+	}
+	defer database.Close()
+
+	// Seed from config values
+	if err := database.SeedAllowlist([]string{"@Alice", "998877"}, []int64{-100111222}, 12345); err != nil {
+		t.Fatalf("seed failed: %v", err)
+	}
+
+	if ok, err := database.IsAllowedUser("alice", 0); err != nil || !ok {
+		t.Errorf("expected seeded @Alice to match lowercase alice, ok=%v err=%v", ok, err)
+	}
+	if ok, err := database.IsAllowedUser("", 998877); err != nil || !ok {
+		t.Errorf("expected seeded numeric ID 998877 to match, ok=%v err=%v", ok, err)
+	}
+	if ok, err := database.IsAllowedGroup(-100111222); err != nil || !ok {
+		t.Errorf("expected seeded group -100111222 to be allowed, ok=%v err=%v", ok, err)
+	}
+
+	// Add & remove user dynamically
+	norm, err := database.AddAllowedUser("  @Bob_Dev ", 12345)
+	if err != nil || norm != "bob_dev" {
+		t.Fatalf("unexpected AddAllowedUser result: %q, err=%v", norm, err)
+	}
+	if ok, _ := database.IsAllowedUser("BOB_DEV", 555); !ok {
+		t.Errorf("expected case-insensitive username match for bob_dev")
+	}
+	removed, err := database.RemoveAllowedUser("@bob_dev")
+	if err != nil || !removed {
+		t.Errorf("expected bob_dev removed, removed=%v err=%v", removed, err)
+	}
+	if ok, _ := database.IsAllowedUser("bob_dev", 555); ok {
+		t.Errorf("expected bob_dev disallowed after removal")
+	}
+
+	// Add, update title, and remove group
+	if err := database.AddAllowedGroup(-100999, "Project Group", 12345); err != nil {
+		t.Fatalf("AddAllowedGroup failed: %v", err)
+	}
+	groups, err := database.ListAllowedGroups()
+	if err != nil || len(groups) != 2 {
+		t.Fatalf("expected 2 groups, got %+v (err=%v)", groups, err)
+	}
+	if removed, err := database.RemoveAllowedGroup(-100999); err != nil || !removed {
+		t.Errorf("expected group -100999 removed, removed=%v err=%v", removed, err)
+	}
+
+	// EnqueueMessageForChat preserves chat_id
+	sess, err := database.GetOrCreateSession("proj", "model", "normal")
+	if err != nil {
+		t.Fatalf("GetOrCreateSession failed: %v", err)
+	}
+	id, _, err := database.EnqueueMessageForChat(sess.ID, -100111222, 998877, "hello group", "")
+	if err != nil {
+		t.Fatalf("EnqueueMessageForChat failed: %v", err)
+	}
+	item, err := database.GetMessageByID(id)
+	if err != nil || item.ChatID != -100111222 || item.UserID != 998877 {
+		t.Errorf("unexpected queued item chat/user: %+v, err=%v", item, err)
+	}
+}

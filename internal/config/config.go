@@ -20,8 +20,10 @@ type Config struct {
 }
 
 type TelegramConfig struct {
-	BotToken      string `yaml:"bot_token"`
-	AllowedUserID int64  `yaml:"allowed_user_id"`
+	BotToken         string   `yaml:"bot_token"`
+	AllowedUserID    int64    `yaml:"allowed_user_id"`
+	AllowedUsernames []string `yaml:"allowed_usernames"`
+	AllowedGroups    []int64  `yaml:"allowed_groups"`
 }
 
 type MobileConfig struct {

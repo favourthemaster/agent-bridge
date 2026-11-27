@@ -21,22 +21,32 @@ type ApprovalManager struct {
 	chatID  int64
 	timers  map[string]*time.Timer
 	msgIDs  map[string]int
+	chatIDs map[string]int64
 	mu      sync.Mutex
 }
 
 func NewApprovalManager(b *bot.Bot, database *db.DB, r runner.Runner, chatID int64) *ApprovalManager {
 	return &ApprovalManager{
-		b:      b,
-		db:     database,
-		runner: r,
-		chatID: chatID,
-		timers: make(map[string]*time.Timer),
-		msgIDs: make(map[string]int),
+		b:       b,
+		db:      database,
+		runner:  r,
+		chatID:  chatID,
+		timers:  make(map[string]*time.Timer),
+		msgIDs:  make(map[string]int),
+		chatIDs: make(map[string]int64),
 	}
 }
 
-// RequestApproval sends an approval request message with inline keyboard buttons.
+// RequestApproval sends an approval request message to the default chat.
 func (am *ApprovalManager) RequestApproval(ctx context.Context, sessionID, eventID, prompt string, timeout time.Duration) error {
+	return am.RequestApprovalInChat(ctx, am.chatID, sessionID, eventID, prompt, timeout)
+}
+
+// RequestApprovalInChat sends an approval request message with inline keyboard buttons to chatID.
+func (am *ApprovalManager) RequestApprovalInChat(ctx context.Context, chatID int64, sessionID, eventID, prompt string, timeout time.Duration) error {
+	if chatID == 0 {
+		chatID = am.chatID
+	}
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
@@ -61,7 +71,7 @@ func (am *ApprovalManager) RequestApproval(ctx context.Context, sessionID, event
 	)
 
 	sentMsg, err := am.b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID:      am.chatID,
+		ChatID:      chatID,
 		Text:        msgText,
 		ParseMode:   models.ParseModeHTML,
 		ReplyMarkup: kb,
@@ -72,6 +82,7 @@ func (am *ApprovalManager) RequestApproval(ctx context.Context, sessionID, event
 
 	am.mu.Lock()
 	am.msgIDs[eventID] = sentMsg.ID
+	am.chatIDs[eventID] = chatID
 	am.timers[eventID] = time.AfterFunc(timeout, func() {
 		am.handleTimeout(eventID, prompt, sentMsg.ID)
 	})
@@ -81,7 +92,7 @@ func (am *ApprovalManager) RequestApproval(ctx context.Context, sessionID, event
 }
 
 // HandleCallback handles clicks on [ Allow ] or [ Deny ] buttons.
-func (am *ApprovalManager) HandleCallback(ctx context.Context, callbackID, data string, messageID int) error {
+func (am *ApprovalManager) HandleCallback(ctx context.Context, callbackID, data string, chatID int64, messageID int) error {
 	// Answer callback query immediately to stop the button spinner
 	_, _ = am.b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
 		CallbackQueryID: callbackID,
@@ -104,8 +115,17 @@ func (am *ApprovalManager) HandleCallback(ctx context.Context, callbackID, data 
 		t.Stop()
 		delete(am.timers, eventID)
 	}
+	storedChatID := am.chatIDs[eventID]
 	delete(am.msgIDs, eventID)
+	delete(am.chatIDs, eventID)
 	am.mu.Unlock()
+
+	if chatID == 0 {
+		chatID = storedChatID
+	}
+	if chatID == 0 {
+		chatID = am.chatID
+	}
 
 	app, err := am.db.GetApproval(eventID)
 	if err != nil || app == nil || app.Status != "pending" {
@@ -128,7 +148,7 @@ func (am *ApprovalManager) HandleCallback(ctx context.Context, callbackID, data 
 		statusText,
 	)
 	_, _ = am.b.EditMessageText(ctx, &bot.EditMessageTextParams{
-		ChatID:    am.chatID,
+		ChatID:    chatID,
 		MessageID: messageID,
 		Text:      editText,
 		ParseMode: models.ParseModeHTML,
@@ -142,7 +162,13 @@ func (am *ApprovalManager) handleTimeout(eventID, prompt string, messageID int) 
 	am.mu.Lock()
 	delete(am.timers, eventID)
 	delete(am.msgIDs, eventID)
+	targetChat := am.chatIDs[eventID]
+	delete(am.chatIDs, eventID)
 	am.mu.Unlock()
+
+	if targetChat == 0 {
+		targetChat = am.chatID
+	}
 
 	app, err := am.db.GetApproval(eventID)
 	if err != nil || app == nil || app.Status != "pending" {
@@ -159,7 +185,7 @@ func (am *ApprovalManager) handleTimeout(eventID, prompt string, messageID int) 
 		formatter.EscapeHTML(prompt),
 	)
 	_, _ = am.b.EditMessageText(ctx, &bot.EditMessageTextParams{
-		ChatID:    am.chatID,
+		ChatID:    targetChat,
 		MessageID: messageID,
 		Text:      editText,
 		ParseMode: models.ParseModeHTML,

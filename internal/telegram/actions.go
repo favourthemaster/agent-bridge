@@ -28,8 +28,19 @@ func NewActionTicker(b *bot.Bot, chatID int64) *ActionTicker {
 // Start begins sending typing action within 1s and refreshes every 4s while busy.
 func (a *ActionTicker) Start() {
 	a.mu.Lock()
+	chatID := a.chatID
+	a.mu.Unlock()
+	a.StartInChat(chatID)
+}
+
+// StartInChat begins sending typing indicators to the specified chatID.
+func (a *ActionTicker) StartInChat(chatID int64) {
+	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	if chatID != 0 {
+		a.chatID = chatID
+	}
 	if a.running {
 		return
 	}
@@ -37,9 +48,10 @@ func (a *ActionTicker) Start() {
 	a.running = true
 	a.stopCh = make(chan struct{})
 	a.ticker = time.NewTicker(4 * time.Second)
+	targetChat := a.chatID
 
 	// Send initial chat action immediately
-	go a.sendAction()
+	go a.sendAction(targetChat)
 
 	go func() {
 		for {
@@ -47,7 +59,10 @@ func (a *ActionTicker) Start() {
 			case <-a.stopCh:
 				return
 			case <-a.ticker.C:
-				a.sendAction()
+				a.mu.Lock()
+				curChat := a.chatID
+				a.mu.Unlock()
+				a.sendAction(curChat)
 			}
 		}
 	}()
@@ -68,12 +83,15 @@ func (a *ActionTicker) Stop() {
 	close(a.stopCh)
 }
 
-func (a *ActionTicker) sendAction() {
+func (a *ActionTicker) sendAction(chatID int64) {
+	if a.b == nil || chatID == 0 {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	_, _ = a.b.SendChatAction(ctx, &bot.SendChatActionParams{
-		ChatID: a.chatID,
+		ChatID: chatID,
 		Action: models.ChatActionTyping,
 	})
 }

@@ -198,3 +198,75 @@ func TestPruneInbox(t *testing.T) {
 	}
 }
 
+
+
+func TestSaveInboxFileNoOverwrite(t *testing.T) {
+	tempProject := t.TempDir()
+
+	first, err := SaveInboxFile(tempProject, "photo.jpg", strings.NewReader("first-bytes"))
+	if err != nil {
+		t.Fatalf("first save failed: %v", err)
+	}
+	second, err := SaveInboxFile(tempProject, "photo.jpg", strings.NewReader("second-bytes"))
+	if err != nil {
+		t.Fatalf("second save failed: %v", err)
+	}
+	third, err := SaveInboxFile(tempProject, "photo.jpg", strings.NewReader("third-bytes"))
+	if err != nil {
+		t.Fatalf("third save failed: %v", err)
+	}
+
+	if first.Path == second.Path || second.Path == third.Path || first.Path == third.Path {
+		t.Fatalf("expected distinct paths for duplicate filenames, got %q, %q, %q", first.Path, second.Path, third.Path)
+	}
+	if first.Filename != "photo.jpg" || second.Filename != "photo_2.jpg" || third.Filename != "photo_3.jpg" {
+		t.Errorf("unexpected filenames: %q, %q, %q", first.Filename, second.Filename, third.Filename)
+	}
+
+	b1, _ := os.ReadFile(first.Path)
+	b2, _ := os.ReadFile(second.Path)
+	b3, _ := os.ReadFile(third.Path)
+	if string(b1) != "first-bytes" || string(b2) != "second-bytes" || string(b3) != "third-bytes" {
+		t.Errorf("file contents overwritten: %q / %q / %q", string(b1), string(b2), string(b3))
+	}
+
+	// Dotfile without extension should also increment cleanly
+	d1, err := SaveInboxFile(tempProject, ".env", strings.NewReader("A=1"))
+	if err != nil {
+		t.Fatalf("dotfile 1 failed: %v", err)
+	}
+	d2, err := SaveInboxFile(tempProject, ".env", strings.NewReader("A=2"))
+	if err != nil {
+		t.Fatalf("dotfile 2 failed: %v", err)
+	}
+	if d1.Path == d2.Path {
+		t.Errorf("expected distinct dotfile paths, got %q", d1.Path)
+	}
+}
+
+func TestScopedAlbumBatcherIsolation(t *testing.T) {
+	var mu sync.Mutex
+	results := make(map[int64]BatchReady)
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	batcher := NewScopedAlbumBatcher(40*time.Millisecond, func(batch BatchReady) {
+		mu.Lock()
+		results[batch.ChatID] = batch
+		mu.Unlock()
+		wg.Done()
+	})
+
+	batcher.AddForBatch("-1001:grpA", BatchMeta{ChatID: -1001, SenderID: 11, PromptPrefix: "[Group A]", Caption: "Album A"}, SavedFile{Filename: "a1.jpg", Path: "/tmp/a1.jpg"})
+	batcher.AddForBatch("-1001:grpA", BatchMeta{ChatID: -1001, SenderID: 11}, SavedFile{Filename: "a2.jpg", Path: "/tmp/a2.jpg"})
+	batcher.AddForBatch("222", BatchMeta{ChatID: 222, SenderID: 222, Caption: "DM file"}, SavedFile{Filename: "dm.pdf", Path: "/tmp/dm.pdf"})
+
+	wg.Wait()
+
+	if len(results[-1001].Files) != 2 || results[-1001].Caption != "Album A" || results[-1001].PromptPrefix != "[Group A]" {
+		t.Errorf("unexpected group batch: %+v", results[-1001])
+	}
+	if len(results[222].Files) != 1 || results[222].Caption != "DM file" {
+		t.Errorf("unexpected DM batch: %+v", results[222])
+	}
+}

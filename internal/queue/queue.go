@@ -39,11 +39,15 @@ type EnqueueResult struct {
 // Submit submits an instruction. If the runner is currently busy, it is enqueued.
 // If idle, it is executed immediately.
 func (m *Manager) Submit(userID int64, text, filesJSON string) (EnqueueResult, error) {
+	return m.SubmitForChat(0, userID, text, filesJSON)
+}
+
+func (m *Manager) SubmitForChat(chatID, userID int64, text, filesJSON string) (EnqueueResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.runner.IsBusy() {
-		id, ahead, err := m.db.EnqueueMessage(m.sessionID, userID, text, filesJSON)
+		id, ahead, err := m.db.EnqueueMessageForChat(m.sessionID, chatID, userID, text, filesJSON)
 		if err != nil {
 			return EnqueueResult{}, fmt.Errorf("queueing message: %w", err)
 		}

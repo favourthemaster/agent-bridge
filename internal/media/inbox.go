@@ -21,11 +21,26 @@ type SavedFile struct {
 	IsVoice  bool
 }
 
-// SaveInboxFile writes an incoming file to <projectDir>/.bridge/inbox/<YYYY-MM-DD>/<filename>.
+// BatchMeta carries chat and reply context attached to a batched media upload.
+type BatchMeta struct {
+	ChatID       int64
+	SenderID     int64
+	PromptPrefix string
+	Caption      string
+}
+
+// BatchReady is delivered when an album or multi-file upload batch finishes debouncing.
+type BatchReady struct {
+	BatchMeta
+	Files []SavedFile
+}
+
+// SaveInboxFile writes an incoming file to <projectDir>/.bridge/inbox/<YYYY-MM-DD>/<filename>,
+// generating a unique suffix (_2, _3, ...) if a file with the same name already exists.
 func SaveInboxFile(projectDir, rawFilename string, r io.Reader) (*SavedFile, error) {
 	cleanName := filepath.Base(rawFilename)
 	cleanName = sanitizeRegex.ReplaceAllString(cleanName, "_")
-	if cleanName == "" || cleanName == "." {
+	if cleanName == "" || cleanName == "." || cleanName == ".." {
 		cleanName = fmt.Sprintf("file_%d", time.Now().UnixNano())
 	}
 
@@ -35,10 +50,9 @@ func SaveInboxFile(projectDir, rawFilename string, r io.Reader) (*SavedFile, err
 		return nil, fmt.Errorf("creating inbox directory: %w", err)
 	}
 
-	targetPath := filepath.Join(targetDir, cleanName)
-	f, err := os.Create(targetPath)
+	f, targetPath, err := openUniqueInboxFile(targetDir, cleanName)
 	if err != nil {
-		return nil, fmt.Errorf("creating file %q: %w", targetPath, err)
+		return nil, err
 	}
 	defer f.Close()
 
@@ -47,24 +61,71 @@ func SaveInboxFile(projectDir, rawFilename string, r io.Reader) (*SavedFile, err
 		return nil, fmt.Errorf("writing file %q: %w", targetPath, err)
 	}
 
-	mimeType := DetectFileType(cleanName)
+	actualName := filepath.Base(targetPath)
+	mimeType := DetectFileType(actualName)
 
 	return &SavedFile{
 		Path:     targetPath,
-		Filename: cleanName,
+		Filename: actualName,
 		MimeType: mimeType,
 		Size:     n,
 	}, nil
 }
 
-// AlbumBatcher collects files arriving within a 2-second window from Telegram media albums.
+func splitStemExt(name string) (string, string) {
+	ext := filepath.Ext(name)
+	// Treat leading dot with no other dots (e.g. ".env") as stem-only.
+	if ext == name {
+		return name, ""
+	}
+	return strings.TrimSuffix(name, ext), ext
+}
+
+func openUniqueInboxFile(targetDir, cleanName string) (*os.File, string, error) {
+	stem, ext := splitStemExt(cleanName)
+
+	tryOpen := func(candidate string) (*os.File, string, error) {
+		p := filepath.Join(targetDir, candidate)
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		return f, p, err
+	}
+
+	if f, p, err := tryOpen(cleanName); err == nil {
+		return f, p, nil
+	} else if !os.IsExist(err) {
+		return nil, "", fmt.Errorf("creating file %q: %w", p, err)
+	}
+
+	for i := 2; i <= 1000; i++ {
+		candidate := fmt.Sprintf("%s_%d%s", stem, i, ext)
+		if f, p, err := tryOpen(candidate); err == nil {
+			return f, p, nil
+		} else if !os.IsExist(err) {
+			return nil, "", fmt.Errorf("creating file %q: %w", p, err)
+		}
+	}
+
+	fallback := fmt.Sprintf("%s_%d%s", stem, time.Now().UnixNano(), ext)
+	f, p, err := tryOpen(fallback)
+	if err != nil {
+		return nil, "", fmt.Errorf("creating file %q: %w", p, err)
+	}
+	return f, p, nil
+}
+
+type albumBatch struct {
+	meta  BatchMeta
+	files []SavedFile
+	timer *time.Timer
+}
+
+// AlbumBatcher collects files arriving within a debounce window from Telegram media albums.
 type AlbumBatcher struct {
-	debounce time.Duration
-	onReady  func(caption string, files []SavedFile)
-	timer    *time.Timer
-	caption  string
-	files    []SavedFile
-	mu       sync.Mutex
+	debounce     time.Duration
+	onReady      func(caption string, files []SavedFile)
+	onReadyBatch func(batch BatchReady)
+	batches      map[string]*albumBatch
+	mu           sync.Mutex
 }
 
 func NewAlbumBatcher(debounce time.Duration, onReady func(caption string, files []SavedFile)) *AlbumBatcher {
@@ -74,33 +135,84 @@ func NewAlbumBatcher(debounce time.Duration, onReady func(caption string, files 
 	return &AlbumBatcher{
 		debounce: debounce,
 		onReady:  onReady,
-		files:    make([]SavedFile, 0),
+		batches:  make(map[string]*albumBatch),
+	}
+}
+
+func NewScopedAlbumBatcher(debounce time.Duration, onReadyBatch func(batch BatchReady)) *AlbumBatcher {
+	if debounce <= 0 {
+		debounce = 2 * time.Second
+	}
+	return &AlbumBatcher{
+		debounce:     debounce,
+		onReadyBatch: onReadyBatch,
+		batches:      make(map[string]*albumBatch),
 	}
 }
 
 func (b *AlbumBatcher) Add(file SavedFile, caption string) {
+	b.AddForBatch("", BatchMeta{Caption: caption}, file)
+}
+
+func (b *AlbumBatcher) AddForBatch(key string, meta BatchMeta, file SavedFile) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	b.files = append(b.files, file)
-	if caption != "" && b.caption == "" {
-		b.caption = caption
+	if b.batches == nil {
+		b.batches = make(map[string]*albumBatch)
 	}
 
-	if b.timer != nil {
-		b.timer.Stop()
+	batch, exists := b.batches[key]
+	if !exists {
+		batch = &albumBatch{
+			meta:  meta,
+			files: make([]SavedFile, 0, 1),
+		}
+		b.batches[key] = batch
+	} else {
+		if meta.Caption != "" && batch.meta.Caption == "" {
+			batch.meta.Caption = meta.Caption
+		}
+		if meta.PromptPrefix != "" && batch.meta.PromptPrefix == "" {
+			batch.meta.PromptPrefix = meta.PromptPrefix
+		}
+		if batch.meta.ChatID == 0 && meta.ChatID != 0 {
+			batch.meta.ChatID = meta.ChatID
+		}
+		if batch.meta.SenderID == 0 && meta.SenderID != 0 {
+			batch.meta.SenderID = meta.SenderID
+		}
 	}
 
-	b.timer = time.AfterFunc(b.debounce, func() {
+	batch.files = append(batch.files, file)
+
+	if batch.timer != nil {
+		batch.timer.Stop()
+	}
+
+	batch.timer = time.AfterFunc(b.debounce, func() {
 		b.mu.Lock()
-		files := b.files
-		capText := b.caption
-		b.files = nil
-		b.caption = ""
+		cur, ok := b.batches[key]
+		if !ok || cur != batch {
+			b.mu.Unlock()
+			return
+		}
+		delete(b.batches, key)
+		ready := BatchReady{
+			BatchMeta: cur.meta,
+			Files:     cur.files,
+		}
 		b.mu.Unlock()
 
-		if b.onReady != nil && len(files) > 0 {
-			b.onReady(capText, files)
+		if len(ready.Files) == 0 {
+			return
+		}
+		if b.onReadyBatch != nil {
+			b.onReadyBatch(ready)
+			return
+		}
+		if b.onReady != nil {
+			b.onReady(ready.Caption, ready.Files)
 		}
 	})
 }
@@ -110,7 +222,7 @@ func BuildPromptForFiles(caption string, files []SavedFile) string {
 	var sb strings.Builder
 
 	// If this is a single voice message from the user, treat it as direct conversational input
-	if len(files) == 1 && (files[0].IsVoice || strings.HasPrefix(files[0].Filename, "voice_note")) {
+	if len(files) == 1 && (files[0].IsVoice || strings.HasPrefix(files[0].Filename, "voice_note") || strings.HasPrefix(files[0].Filename, "voice_")) {
 		if strings.TrimSpace(caption) != "" {
 			sb.WriteString(caption + "\n\n")
 		}
@@ -121,6 +233,8 @@ func BuildPromptForFiles(caption string, files []SavedFile) string {
 
 	if strings.TrimSpace(caption) != "" {
 		sb.WriteString(caption + "\n\n")
+	} else if len(files) > 1 {
+		sb.WriteString("Describe what these files are and ask what I want done with them.\n\n")
 	} else {
 		sb.WriteString("Describe what this is and ask what I want done with it.\n\n")
 	}
@@ -185,4 +299,3 @@ func PruneInbox(projectDir string, retentionDays int) (int, error) {
 
 	return prunedCount, nil
 }
-

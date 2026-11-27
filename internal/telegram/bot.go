@@ -40,8 +40,11 @@ type BridgeBot struct {
 	outboxWatcher *media.OutboxWatcher
 	batcher       *media.AlbumBatcher
 
-	curProject string
-	curSession *db.SessionRecord
+	botUsername string
+
+	curProject   string
+	curSession   *db.SessionRecord
+	activeChatID int64
 
 	activeCard      *activity.Card
 	cardDebouncer   *activity.Debouncer
@@ -64,6 +67,7 @@ type BridgeBot struct {
 
 type queueManagerInterface interface {
 	Submit(userID int64, text, filesJSON string) (EnqueueResult, error)
+	SubmitForChat(chatID, userID int64, text, filesJSON string) (EnqueueResult, error)
 	DrainNext() (*db.QueueItem, error)
 	PendingCount() (int, error)
 	Clear() (int, error)
@@ -78,25 +82,37 @@ type EnqueueResult struct {
 
 // QueueAdapter adapts internal/queue.Manager to queueManagerInterface.
 type QueueAdapter struct {
-	SubmitFn       func(userID int64, text, filesJSON string) (EnqueueResult, error)
-	DrainNextFn    func() (*db.QueueItem, error)
-	PendingCountFn func() (int, error)
-	ClearFn        func() (int, error)
-	SetSessionIDFn func(id string)
+	SubmitFn        func(userID int64, text, filesJSON string) (EnqueueResult, error)
+	SubmitForChatFn func(chatID, userID int64, text, filesJSON string) (EnqueueResult, error)
+	DrainNextFn     func() (*db.QueueItem, error)
+	PendingCountFn  func() (int, error)
+	ClearFn         func() (int, error)
+	SetSessionIDFn  func(id string)
 }
 
 func (q *QueueAdapter) Submit(userID int64, text, filesJSON string) (EnqueueResult, error) {
 	return q.SubmitFn(userID, text, filesJSON)
 }
+
+func (q *QueueAdapter) SubmitForChat(chatID, userID int64, text, filesJSON string) (EnqueueResult, error) {
+	if q.SubmitForChatFn != nil {
+		return q.SubmitForChatFn(chatID, userID, text, filesJSON)
+	}
+	return q.SubmitFn(userID, text, filesJSON)
+}
+
 func (q *QueueAdapter) DrainNext() (*db.QueueItem, error) {
 	return q.DrainNextFn()
 }
+
 func (q *QueueAdapter) PendingCount() (int, error) {
 	return q.PendingCountFn()
 }
+
 func (q *QueueAdapter) Clear() (int, error) {
 	return q.ClearFn()
 }
+
 func (q *QueueAdapter) SetSessionID(id string) {
 	if q.SetSessionIDFn != nil {
 		q.SetSessionIDFn(id)
@@ -109,13 +125,18 @@ func NewBridgeBot(
 	r runner.Runner,
 	q queueManagerInterface,
 ) (*BridgeBot, error) {
+	if err := database.SeedAllowlist(cfg.Telegram.AllowedUsernames, cfg.Telegram.AllowedGroups, cfg.Telegram.AllowedUserID); err != nil {
+		return nil, fmt.Errorf("seeding allowlist: %w", err)
+	}
+
 	bb := &BridgeBot{
-		cfg:        cfg,
-		db:         database,
-		runner:     r,
-		queue:      q,
-		redactor:   redact.New(),
-		curProject: cfg.Defaults.Project,
+		cfg:          cfg,
+		db:           database,
+		runner:       r,
+		queue:        q,
+		redactor:     redact.New(),
+		curProject:   cfg.Defaults.Project,
+		activeChatID: cfg.Telegram.AllowedUserID,
 	}
 
 	// Determine starting project
@@ -145,7 +166,7 @@ func NewBridgeBot(
 
 	// Initialize Bot client
 	opts := []bot.Option{
-		bot.WithMiddlewares(AuthMiddleware(cfg.Telegram.AllowedUserID)),
+		bot.WithMiddlewares(DynamicAuthMiddleware(cfg.Telegram.AllowedUserID, database)),
 		bot.WithDefaultHandler(bb.handleUpdate),
 	}
 
@@ -158,11 +179,31 @@ func NewBridgeBot(
 	bb.actionTicker = NewActionTicker(b, cfg.Telegram.AllowedUserID)
 	bb.approvals = NewApprovalManager(b, database, r, cfg.Telegram.AllowedUserID)
 	bb.commands = NewCommandHandler(b, cfg, database, r, cfg.Telegram.AllowedUserID, sess, bb.curProject)
+	bb.commands.SetOnSessionChange(func(newSess *db.SessionRecord, proj string) {
+		bb.mu.Lock()
+		bb.curSession = newSess
+		bb.curProject = proj
+		bb.mu.Unlock()
+		if bb.queue != nil && newSess != nil {
+			bb.queue.SetSessionID(newSess.ID)
+		}
+	})
 
-	// Album batcher (2 seconds debounce)
-	bb.batcher = media.NewAlbumBatcher(2*time.Second, func(caption string, files []media.SavedFile) {
-		prompt := media.BuildPromptForFiles(caption, files)
-		bb.submitInstruction(prompt)
+	// Album batcher (2 seconds debounce, scoped per chat/media group)
+	bb.batcher = media.NewScopedAlbumBatcher(2*time.Second, func(batch media.BatchReady) {
+		prompt := media.BuildPromptForFiles(batch.Caption, batch.Files)
+		if strings.TrimSpace(batch.PromptPrefix) != "" {
+			prompt = batch.PromptPrefix + "\n\n" + prompt
+		}
+		chatID := batch.ChatID
+		if chatID == 0 {
+			chatID = bb.cfg.Telegram.AllowedUserID
+		}
+		senderID := batch.SenderID
+		if senderID == 0 {
+			senderID = bb.cfg.Telegram.AllowedUserID
+		}
+		bb.submitInstructionForChat(chatID, senderID, prompt)
 	})
 
 	// Start outbox watcher for active project
@@ -181,7 +222,32 @@ func NewBridgeBot(
 	return bb, nil
 }
 
+func (bb *BridgeBot) getActiveChatID() int64 {
+	bb.mu.Lock()
+	defer bb.mu.Unlock()
+	if bb.activeChatID != 0 {
+		return bb.activeChatID
+	}
+	return bb.cfg.Telegram.AllowedUserID
+}
+
+func (bb *BridgeBot) setActiveChatID(chatID int64) {
+	if chatID == 0 {
+		chatID = bb.cfg.Telegram.AllowedUserID
+	}
+	bb.mu.Lock()
+	bb.activeChatID = chatID
+	bb.mu.Unlock()
+}
+
 func (bb *BridgeBot) Start(ctx context.Context) error {
+	if me, err := bb.b.GetMe(ctx); err == nil && me != nil && me.Username != "" {
+		bb.mu.Lock()
+		bb.botUsername = me.Username
+		bb.mu.Unlock()
+		bb.commands.SetBotUsername(me.Username)
+	}
+
 	// Register commands in Telegram menu
 	_ = bb.registerCommands(ctx)
 
@@ -205,6 +271,7 @@ func (bb *BridgeBot) Start(ctx context.Context) error {
 			log.Printf("[BridgeBot] Error draining queue on startup: %v", err)
 		} else if item != nil {
 			log.Printf("[BridgeBot] Startup: drained queued item %d: %q", item.ID, item.Text)
+			bb.setActiveChatID(item.ChatID)
 			bb.startTurnUI()
 		}
 	}()
@@ -223,6 +290,10 @@ func (bb *BridgeBot) registerCommands(ctx context.Context) error {
 		{Command: "queue", Description: "View or clear instruction queue"},
 		{Command: "get", Description: "Download a file from the project"},
 		{Command: "autoapprove", Description: "Toggle unattended auto-approval mode"},
+		{Command: "user", Description: "Manage allowed usernames/IDs"},
+		{Command: "group", Description: "Manage allowed group chats"},
+		{Command: "allowlist", Description: "Show allowed users and groups"},
+		{Command: "sendto", Description: "Send a message to an allowed chat"},
 		{Command: "quiet", Description: "Set progress verbosity to quiet"},
 		{Command: "normal", Description: "Set progress verbosity to normal"},
 		{Command: "verbose", Description: "Set progress verbosity to verbose"},
@@ -251,6 +322,8 @@ func (bb *BridgeBot) sendFileToTelegram(path string, cat media.FileCategory) err
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
+	targetChat := bb.getActiveChatID()
+
 	// If file is .txt or .md and under 4KB, send as text message rather than document attachment
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".txt" || ext == ".md" {
@@ -261,7 +334,7 @@ func (bb *BridgeBot) sendFileToTelegram(path string, cat media.FileCategory) err
 				text := strings.TrimSpace(string(data))
 				if text != "" {
 					_, err = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-						ChatID:    bb.cfg.Telegram.AllowedUserID,
+						ChatID:    targetChat,
 						Text:      fmt.Sprintf("📢 <b>Progress:</b>\n%s", formatter.EscapeHTML(text)),
 						ParseMode: models.ParseModeHTML,
 					})
@@ -286,25 +359,25 @@ func (bb *BridgeBot) sendFileToTelegram(path string, cat media.FileCategory) err
 	switch cat {
 	case media.CategoryPhoto:
 		_, err = bb.b.SendPhoto(ctx, &bot.SendPhotoParams{
-			ChatID:  bb.cfg.Telegram.AllowedUserID,
+			ChatID:  targetChat,
 			Photo:   inputUpload,
 			Caption: filename,
 		})
 	case media.CategoryAudio:
 		_, err = bb.b.SendAudio(ctx, &bot.SendAudioParams{
-			ChatID:  bb.cfg.Telegram.AllowedUserID,
+			ChatID:  targetChat,
 			Audio:   inputUpload,
 			Caption: filename,
 		})
 	case media.CategoryVideo:
 		_, err = bb.b.SendVideo(ctx, &bot.SendVideoParams{
-			ChatID:  bb.cfg.Telegram.AllowedUserID,
+			ChatID:  targetChat,
 			Video:   inputUpload,
 			Caption: filename,
 		})
 	default:
 		_, err = bb.b.SendDocument(ctx, &bot.SendDocumentParams{
-			ChatID:   bb.cfg.Telegram.AllowedUserID,
+			ChatID:   targetChat,
 			Document: inputUpload,
 			Caption:  filename,
 		})
@@ -327,52 +400,309 @@ func (bb *BridgeBot) handleUpdate(ctx context.Context, b *bot.Bot, update *model
 	}
 
 	msg := update.Message
+	chatID := msg.Chat.ID
+	if chatID == 0 {
+		chatID = bb.cfg.Telegram.AllowedUserID
+	}
+	var senderID int64
+	if msg.From != nil {
+		senderID = msg.From.ID
+	}
 
-	// Check for commands
-	if msg.Text != "" && strings.HasPrefix(msg.Text, "/") {
-		if bb.commands.HandleCommand(ctx, msg.Text) {
+	// Keep group title fresh in DB when receiving activity in an allowed group
+	if (msg.Chat.Type == models.ChatTypeGroup || msg.Chat.Type == models.ChatTypeSupergroup) && msg.Chat.Title != "" {
+		if ok, _ := bb.db.IsAllowedGroup(chatID); ok {
+			_ = bb.db.AddAllowedGroup(chatID, msg.Chat.Title, senderID)
+		}
+	}
+
+	// Check for slash commands (including /cmd@botusername)
+	if msg.Text != "" && strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
+		if isCommandForOtherBot(msg.Text, bb.getBotUsername()) {
+			return
+		}
+		if bb.commands.HandleCommandWithContext(ctx, CommandContext{
+			ChatID:    chatID,
+			ChatType:  msg.Chat.Type,
+			ChatTitle: msg.Chat.Title,
+			SenderID:  senderID,
+		}, msg.Text) {
 			return
 		}
 	}
 
-	// Check for voice note / audio / photo / document
+	bb.mu.Lock()
+	projectPath := bb.cfg.Projects[bb.curProject].Path
+	bb.mu.Unlock()
+
+	promptPrefix := bb.buildMessagePrefix(ctx, msg, projectPath)
+	batchKey := buildMediaBatchKey(chatID, msg.MediaGroupID)
+
+	// Check for voice note / audio / photo / video / document
 	if msg.Voice != nil {
-		bb.downloadAndQueueMedia(ctx, msg.Voice.FileID, "voice_note.ogg", msg.Caption, true)
+		bb.downloadAndQueueMedia(ctx, chatID, senderID, batchKey, promptPrefix, msg.Voice.FileID, fmt.Sprintf("voice_%d.ogg", msg.ID), msg.Caption, true)
 		return
 	}
 	if msg.Audio != nil {
 		name := msg.Audio.FileName
 		if name == "" {
-			name = "audio.mp3"
+			name = fmt.Sprintf("audio_%d.mp3", msg.ID)
 		}
-		bb.downloadAndQueueMedia(ctx, msg.Audio.FileID, name, msg.Caption, false)
+		bb.downloadAndQueueMedia(ctx, chatID, senderID, batchKey, promptPrefix, msg.Audio.FileID, name, msg.Caption, false)
 		return
 	}
 	if len(msg.Photo) > 0 {
-		// Get highest resolution photo
 		photo := msg.Photo[len(msg.Photo)-1]
-		bb.downloadAndQueueMedia(ctx, photo.FileID, "photo.jpg", msg.Caption, false)
+		bb.downloadAndQueueMedia(ctx, chatID, senderID, batchKey, promptPrefix, photo.FileID, fmt.Sprintf("photo_%d.jpg", msg.ID), msg.Caption, false)
+		return
+	}
+	if msg.Video != nil {
+		name := msg.Video.FileName
+		if name == "" {
+			name = fmt.Sprintf("video_%d.mp4", msg.ID)
+		}
+		bb.downloadAndQueueMedia(ctx, chatID, senderID, batchKey, promptPrefix, msg.Video.FileID, name, msg.Caption, false)
 		return
 	}
 	if msg.Document != nil {
-		bb.downloadAndQueueMedia(ctx, msg.Document.FileID, msg.Document.FileName, msg.Caption, false)
+		name := msg.Document.FileName
+		if name == "" {
+			name = fmt.Sprintf("document_%d", msg.ID)
+		}
+		bb.downloadAndQueueMedia(ctx, chatID, senderID, batchKey, promptPrefix, msg.Document.FileID, name, msg.Caption, false)
 		return
 	}
 
 	// Standard text instruction
 	if msg.Text != "" {
-		bb.submitInstruction(msg.Text)
+		cleanText := stripLeadingBotMention(msg.Text, bb.getBotUsername())
+		if cleanText == "" && strings.TrimSpace(promptPrefix) == "" {
+			return
+		}
+		fullPrompt := cleanText
+		if strings.TrimSpace(promptPrefix) != "" {
+			if cleanText == "" {
+				cleanText = "Respond to or help with the tagged message above."
+			}
+			fullPrompt = promptPrefix + "\n\n" + cleanText
+		}
+		bb.submitInstructionForChat(chatID, senderID, fullPrompt)
 	}
 }
 
+func (bb *BridgeBot) getBotUsername() string {
+	bb.mu.Lock()
+	defer bb.mu.Unlock()
+	return bb.botUsername
+}
+
+func isCommandForOtherBot(text, botUsername string) bool {
+	if botUsername == "" {
+		return false
+	}
+	fields := strings.Fields(text)
+	if len(fields) == 0 || !strings.HasPrefix(fields[0], "/") {
+		return false
+	}
+	idx := strings.Index(fields[0], "@")
+	if idx == -1 {
+		return false
+	}
+	target := fields[0][idx+1:]
+	return target != "" && !strings.EqualFold(target, botUsername)
+}
+
+func stripLeadingBotMention(text, botUsername string) string {
+	trimmed := strings.TrimSpace(text)
+	if botUsername == "" || trimmed == "" {
+		return trimmed
+	}
+	mention := "@" + strings.ToLower(botUsername)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, mention) {
+		rest := trimmed[len(mention):]
+		if rest == "" || rest[0] == ' ' || rest[0] == '\n' || rest[0] == '\t' || rest[0] == ',' || rest[0] == ':' {
+			return strings.TrimSpace(strings.TrimLeft(rest, ":,"))
+		}
+	}
+	return trimmed
+}
+
+func buildMediaBatchKey(chatID int64, mediaGroupID string) string {
+	if mediaGroupID != "" {
+		return fmt.Sprintf("%d:%s", chatID, mediaGroupID)
+	}
+	return fmt.Sprintf("%d", chatID)
+}
+
+func formatTelegramUser(u *models.User, senderChat *models.Chat) string {
+	if u != nil {
+		name := strings.TrimSpace(strings.TrimSpace(u.FirstName + " " + u.LastName))
+		var parts []string
+		if name != "" {
+			parts = append(parts, name)
+		}
+		if u.Username != "" {
+			parts = append(parts, "@"+u.Username)
+		}
+		label := strings.Join(parts, " / ")
+		if label == "" {
+			label = fmt.Sprintf("user_%d", u.ID)
+		}
+		if u.IsBot {
+			label += " (bot)"
+		}
+		return label
+	}
+	if senderChat != nil {
+		if senderChat.Title != "" {
+			return senderChat.Title
+		}
+		if senderChat.Username != "" {
+			return "@" + senderChat.Username
+		}
+	}
+	return "unknown"
+}
+
+func (bb *BridgeBot) buildMessagePrefix(ctx context.Context, msg *models.Message, projectPath string) string {
+	var sections []string
+
+	if msg.Chat.Type == models.ChatTypeGroup || msg.Chat.Type == models.ChatTypeSupergroup {
+		groupName := msg.Chat.Title
+		if groupName == "" {
+			groupName = fmt.Sprintf("group_%d", msg.Chat.ID)
+		}
+		senderLabel := formatTelegramUser(msg.From, msg.SenderChat)
+		sections = append(sections, fmt.Sprintf("[Group: %q | From: %s]", groupName, senderLabel))
+	}
+
+	if msg.ReplyToMessage != nil {
+		replyCtx := bb.formatReplyContext(ctx, msg.ReplyToMessage, msg.Quote, projectPath)
+		if replyCtx != "" {
+			sections = append(sections, replyCtx)
+		}
+	} else if msg.Quote != nil && strings.TrimSpace(msg.Quote.Text) != "" {
+		sections = append(sections, fmt.Sprintf("[Quoted message excerpt:\n%s]", strings.TrimSpace(msg.Quote.Text)))
+	}
+
+	return strings.Join(sections, "\n")
+}
+
+func (bb *BridgeBot) formatReplyContext(ctx context.Context, reply *models.Message, quote *models.TextQuote, projectPath string) string {
+	if reply == nil {
+		return ""
+	}
+
+	sender := formatTelegramUser(reply.From, reply.SenderChat)
+	var lines []string
+	lines = append(lines, fmt.Sprintf("[Replying to tagged message from %s:", sender))
+
+	if quote != nil && strings.TrimSpace(quote.Text) != "" {
+		lines = append(lines, fmt.Sprintf("Quoted excerpt: %s", strings.TrimSpace(quote.Text)))
+	}
+
+	body := strings.TrimSpace(reply.Text)
+	if body == "" {
+		body = strings.TrimSpace(reply.Caption)
+	}
+	if body != "" {
+		const maxReplyChars = 4000
+		if len(body) > maxReplyChars {
+			body = body[:maxReplyChars] + "... [truncated]"
+		}
+		lines = append(lines, body)
+	}
+
+	// If the tagged/replied message also contains media, save it to inbox so the agent can inspect it.
+	if bb.b != nil && projectPath != "" {
+		if savedPath := bb.saveReplyAttachment(ctx, reply, projectPath); savedPath != "" {
+			lines = append(lines, fmt.Sprintf("Attached file in tagged message: %s", savedPath))
+		}
+	} else {
+		if desc := describeReplyMedia(reply); desc != "" {
+			lines = append(lines, desc)
+		}
+	}
+
+	lines = append(lines, "]")
+	return strings.Join(lines, "\n")
+}
+
+func describeReplyMedia(reply *models.Message) string {
+	switch {
+	case len(reply.Photo) > 0:
+		return "Attached media in tagged message: photo"
+	case reply.Document != nil:
+		return fmt.Sprintf("Attached media in tagged message: document (%s)", reply.Document.FileName)
+	case reply.Voice != nil:
+		return "Attached media in tagged message: voice message"
+	case reply.Audio != nil:
+		return fmt.Sprintf("Attached media in tagged message: audio (%s)", reply.Audio.FileName)
+	case reply.Video != nil:
+		return fmt.Sprintf("Attached media in tagged message: video (%s)", reply.Video.FileName)
+	default:
+		return ""
+	}
+}
+
+func (bb *BridgeBot) saveReplyAttachment(ctx context.Context, reply *models.Message, projectPath string) string {
+	var fileID, filename string
+	switch {
+	case len(reply.Photo) > 0:
+		fileID = reply.Photo[len(reply.Photo)-1].FileID
+		filename = fmt.Sprintf("reply_photo_%d.jpg", reply.ID)
+	case reply.Document != nil:
+		fileID = reply.Document.FileID
+		filename = reply.Document.FileName
+		if filename == "" {
+			filename = fmt.Sprintf("reply_document_%d", reply.ID)
+		}
+	case reply.Voice != nil:
+		fileID = reply.Voice.FileID
+		filename = fmt.Sprintf("reply_voice_%d.ogg", reply.ID)
+	case reply.Audio != nil:
+		fileID = reply.Audio.FileID
+		filename = reply.Audio.FileName
+		if filename == "" {
+			filename = fmt.Sprintf("reply_audio_%d.mp3", reply.ID)
+		}
+	case reply.Video != nil:
+		fileID = reply.Video.FileID
+		filename = reply.Video.FileName
+		if filename == "" {
+			filename = fmt.Sprintf("reply_video_%d.mp4", reply.ID)
+		}
+	default:
+		return ""
+	}
+
+	saved, err := bb.downloadToInbox(ctx, projectPath, fileID, filename)
+	if err != nil {
+		return describeReplyMedia(reply)
+	}
+	return fmt.Sprintf("%s (Type: %s, Size: %d bytes)", saved.Path, saved.MimeType, saved.Size)
+}
+
 func (bb *BridgeBot) submitInstruction(text string) {
+	bb.submitInstructionForChat(bb.cfg.Telegram.AllowedUserID, bb.cfg.Telegram.AllowedUserID, text)
+}
+
+func (bb *BridgeBot) submitInstructionForChat(chatID, userID int64, text string) {
+	if chatID == 0 {
+		chatID = bb.cfg.Telegram.AllowedUserID
+	}
+	if userID == 0 {
+		userID = bb.cfg.Telegram.AllowedUserID
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	res, err := bb.queue.Submit(bb.cfg.Telegram.AllowedUserID, text, "")
+	res, err := bb.queue.SubmitForChat(chatID, userID, text, "")
 	if err != nil {
 		_, _ = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: bb.cfg.Telegram.AllowedUserID,
+			ChatID: chatID,
 			Text:   fmt.Sprintf("❌ Error submitting instruction: %v", err),
 		})
 		return
@@ -391,7 +721,7 @@ func (bb *BridgeBot) submitInstruction(text string) {
 			}
 		}
 		_, _ = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID:              bb.cfg.Telegram.AllowedUserID,
+			ChatID:              chatID,
 			Text:                fmt.Sprintf("⏳ <i>Queued (%d ahead)</i>", res.AheadCount),
 			ParseMode:           models.ParseModeHTML,
 			DisableNotification: true,
@@ -400,11 +730,14 @@ func (bb *BridgeBot) submitInstruction(text string) {
 		return
 	}
 
-	// Started directly: setup activity card & typing indicator
+	// Started directly: set active chat and setup activity card & typing indicator
+	bb.setActiveChatID(chatID)
 	bb.startTurnUI()
 }
 
 func (bb *BridgeBot) startTurnUI() {
+	targetChat := bb.getActiveChatID()
+
 	bb.streamMu.Lock()
 	if bb.streamTimer != nil {
 		bb.streamTimer.Stop()
@@ -438,7 +771,7 @@ func (bb *BridgeBot) startTurnUI() {
 	})
 	bb.mu.Unlock()
 
-	bb.actionTicker.Start()
+	bb.actionTicker.StartInChat(targetChat)
 
 	// Task running longer than 10 minutes notice (repeats every 10 min, silent)
 	go func() {
@@ -452,12 +785,16 @@ func (bb *BridgeBot) startTurnUI() {
 				bb.mu.Lock()
 				proj := bb.curProject
 				start := bb.turnStartTime
+				chatID := bb.activeChatID
 				bb.mu.Unlock()
+				if chatID == 0 {
+					chatID = bb.cfg.Telegram.AllowedUserID
+				}
 
 				elapsed := t.Sub(start).Round(time.Minute)
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				_, _ = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-					ChatID:              bb.cfg.Telegram.AllowedUserID,
+					ChatID:              chatID,
 					Text:                fmt.Sprintf("⏳ <i>Task still running on <b>%s</b> (%s elapsed)</i>", formatter.EscapeHTML(proj), elapsed),
 					ParseMode:           models.ParseModeHTML,
 					DisableNotification: true,
@@ -477,13 +814,18 @@ func (bb *BridgeBot) renderCardUpdate(html string) error {
 		return nil
 	}
 
+	targetChat := bb.activeChatID
+	if targetChat == 0 {
+		targetChat = bb.cfg.Telegram.AllowedUserID
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	if bb.isFirstCardSend || bb.cardMessageID == 0 {
 		bb.isFirstCardSend = false
 		sent, err := bb.b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID:              bb.cfg.Telegram.AllowedUserID,
+			ChatID:              targetChat,
 			Text:                trimmed,
 			ParseMode:           models.ParseModeHTML,
 			DisableNotification: true,
@@ -495,7 +837,7 @@ func (bb *BridgeBot) renderCardUpdate(html string) error {
 	}
 
 	_, err := bb.b.EditMessageText(ctx, &bot.EditMessageTextParams{
-		ChatID:    bb.cfg.Telegram.AllowedUserID,
+		ChatID:    targetChat,
 		MessageID: bb.cardMessageID,
 		Text:      trimmed,
 		ParseMode: models.ParseModeHTML,
@@ -547,13 +889,14 @@ func (bb *BridgeBot) flushStreamEditLocked() {
 	}
 
 	htmlText := formatter.MarkdownToHTML(display)
+	targetChat := bb.getActiveChatID()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	if bb.streamMessageID == 0 {
 		sent, err := bb.b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID:    bb.cfg.Telegram.AllowedUserID,
+			ChatID:    targetChat,
 			Text:      htmlText,
 			ParseMode: models.ParseModeHTML,
 		})
@@ -562,7 +905,7 @@ func (bb *BridgeBot) flushStreamEditLocked() {
 		} else if err != nil {
 			plain := formatter.StripHTML(display)
 			sentPlain, errPlain := bb.b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID: bb.cfg.Telegram.AllowedUserID,
+				ChatID: targetChat,
 				Text:   plain,
 			})
 			if errPlain == nil && sentPlain != nil {
@@ -573,7 +916,7 @@ func (bb *BridgeBot) flushStreamEditLocked() {
 	}
 
 	_, err := bb.b.EditMessageText(ctx, &bot.EditMessageTextParams{
-		ChatID:    bb.cfg.Telegram.AllowedUserID,
+		ChatID:    targetChat,
 		MessageID: bb.streamMessageID,
 		Text:      htmlText,
 		ParseMode: models.ParseModeHTML,
@@ -581,7 +924,7 @@ func (bb *BridgeBot) flushStreamEditLocked() {
 	if err != nil {
 		plain := formatter.StripHTML(display)
 		_, _ = bb.b.EditMessageText(ctx, &bot.EditMessageTextParams{
-			ChatID:    bb.cfg.Telegram.AllowedUserID,
+			ChatID:    targetChat,
 			MessageID: bb.streamMessageID,
 			Text:      plain,
 		})
@@ -589,6 +932,8 @@ func (bb *BridgeBot) flushStreamEditLocked() {
 }
 
 func (bb *BridgeBot) handleRunnerEvent(ev parser.ParsedEvent) {
+	targetChat := bb.getActiveChatID()
+
 	switch ev.Type {
 	case parser.EventAssistantChunk:
 		bb.handleStreamChunk(ev.Text)
@@ -628,7 +973,7 @@ func (bb *BridgeBot) handleRunnerEvent(ev parser.ParsedEvent) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_, _ = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID:              bb.cfg.Telegram.AllowedUserID,
+				ChatID:              targetChat,
 				Text:                fmt.Sprintf("⚡ <i>Auto-Approved:</i> <code>%s</code>", formatter.EscapeHTML(ev.Text)),
 				ParseMode:           models.ParseModeHTML,
 				DisableNotification: true,
@@ -647,7 +992,7 @@ func (bb *BridgeBot) handleRunnerEvent(ev parser.ParsedEvent) {
 		timeout := time.Duration(bb.cfg.Limits.ApprovalTimeoutMinutes) * time.Minute
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = bb.approvals.RequestApproval(ctx, bb.curSession.ID, ev.ID, ev.Text, timeout)
+		_ = bb.approvals.RequestApprovalInChat(ctx, targetChat, bb.curSession.ID, ev.ID, ev.Text, timeout)
 
 	case parser.EventPromptReady:
 		bb.finishTurn(ev.Text, ev.Thinking)
@@ -681,7 +1026,7 @@ func (bb *BridgeBot) handleRunnerEvent(ev parser.ParsedEvent) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_, _ = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID:              bb.cfg.Telegram.AllowedUserID,
+			ChatID:              targetChat,
 			Text:                fmt.Sprintf("⚠️ <b>Runner Alert</b>: %s", formatter.EscapeHTML(ev.Text)),
 			ParseMode:           models.ParseModeHTML,
 			DisableNotification: false,
@@ -695,6 +1040,7 @@ func (bb *BridgeBot) handleRunnerEvent(ev parser.ParsedEvent) {
 				log.Printf("[BridgeBot] Error draining queue after runner error: %v", err)
 			} else if item != nil {
 				log.Printf("[BridgeBot] Drained queued item %d: %q", item.ID, item.Text)
+				bb.setActiveChatID(item.ChatID)
 				bb.startTurnUI()
 			}
 		}()
@@ -703,6 +1049,8 @@ func (bb *BridgeBot) handleRunnerEvent(ev parser.ParsedEvent) {
 
 func (bb *BridgeBot) finishTurn(finalText, thinking string) {
 	bb.actionTicker.Stop()
+
+	targetChat := bb.getActiveChatID()
 
 	bb.mu.Lock()
 	if bb.longTaskStopCh != nil {
@@ -760,13 +1108,13 @@ func (bb *BridgeBot) finishTurn(finalText, thinking string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	log.Printf("[BridgeBot] finishTurn: streamMsgID=%d, dispatching rich response (length: %d)", streamMsgID, len(richMarkdown))
+	log.Printf("[BridgeBot] finishTurn: chat=%d streamMsgID=%d, dispatching rich response (length: %d)", targetChat, streamMsgID, len(richMarkdown))
 
 	// Try sending via RichMessage for native tables, headings, and 32KB capacity
 	sentRich := false
 	if streamMsgID > 0 {
 		_, err := bb.b.EditMessageText(ctx, &bot.EditMessageTextParams{
-			ChatID:    bb.cfg.Telegram.AllowedUserID,
+			ChatID:    targetChat,
 			MessageID: streamMsgID,
 			RichMessage: &models.InputRichMessage{
 				Markdown: richMarkdown,
@@ -781,7 +1129,7 @@ func (bb *BridgeBot) finishTurn(finalText, thinking string) {
 
 	if !sentRich {
 		_, err := bb.b.SendRichMessage(ctx, &bot.SendRichMessageParams{
-			ChatID: bb.cfg.Telegram.AllowedUserID,
+			ChatID: targetChat,
 			RichMessage: models.InputRichMessage{
 				Markdown: richMarkdown,
 			},
@@ -805,7 +1153,7 @@ func (bb *BridgeBot) finishTurn(finalText, thinking string) {
 		chunks := formatter.SplitMessage(formattedHTML, 4000)
 		if streamMsgID > 0 && len(chunks) > 0 {
 			_, err := bb.b.EditMessageText(ctx, &bot.EditMessageTextParams{
-				ChatID:    bb.cfg.Telegram.AllowedUserID,
+				ChatID:    targetChat,
 				MessageID: streamMsgID,
 				Text:      chunks[0],
 				ParseMode: models.ParseModeHTML,
@@ -813,7 +1161,7 @@ func (bb *BridgeBot) finishTurn(finalText, thinking string) {
 			if err != nil {
 				plain := formatter.StripHTML(chunks[0])
 				_, _ = bb.b.EditMessageText(ctx, &bot.EditMessageTextParams{
-					ChatID:    bb.cfg.Telegram.AllowedUserID,
+					ChatID:    targetChat,
 					MessageID: streamMsgID,
 					Text:      plain,
 				})
@@ -821,14 +1169,14 @@ func (bb *BridgeBot) finishTurn(finalText, thinking string) {
 
 			for _, chunk := range chunks[1:] {
 				_, err := bb.b.SendMessage(ctx, &bot.SendMessageParams{
-					ChatID:    bb.cfg.Telegram.AllowedUserID,
+					ChatID:    targetChat,
 					Text:      chunk,
 					ParseMode: models.ParseModeHTML,
 				})
 				if err != nil {
 					plain := formatter.StripHTML(chunk)
 					_, _ = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-						ChatID: bb.cfg.Telegram.AllowedUserID,
+						ChatID: targetChat,
 						Text:   plain,
 					})
 				}
@@ -836,14 +1184,14 @@ func (bb *BridgeBot) finishTurn(finalText, thinking string) {
 		} else {
 			for _, chunk := range chunks {
 				_, err := bb.b.SendMessage(ctx, &bot.SendMessageParams{
-					ChatID:    bb.cfg.Telegram.AllowedUserID,
+					ChatID:    targetChat,
 					Text:      chunk,
 					ParseMode: models.ParseModeHTML,
 				})
 				if err != nil {
 					plain := formatter.StripHTML(chunk)
 					_, _ = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-						ChatID: bb.cfg.Telegram.AllowedUserID,
+						ChatID: targetChat,
 						Text:   plain,
 					})
 				}
@@ -853,7 +1201,7 @@ func (bb *BridgeBot) finishTurn(finalText, thinking string) {
 
 	// Dispatch extracted images directly to Telegram as native photos / albums
 	if len(extractedImgs) > 0 {
-		bb.dispatchImages(ctx, extractedImgs)
+		bb.dispatchImages(ctx, targetChat, extractedImgs)
 	}
 
 	// Drain next message from queue if waiting
@@ -864,13 +1212,22 @@ func (bb *BridgeBot) finishTurn(finalText, thinking string) {
 			log.Printf("[BridgeBot] Error draining queue: %v", err)
 		} else if item != nil {
 			log.Printf("[BridgeBot] Drained queued item %d: %q", item.ID, item.Text)
+			bb.setActiveChatID(item.ChatID)
 			bb.startTurnUI()
 		}
 	}()
 }
 
+func (bb *BridgeBot) getCallbackChatID(cb *models.CallbackQuery) int64 {
+	if cb != nil && cb.Message.Message != nil && cb.Message.Message.Chat.ID != 0 {
+		return cb.Message.Message.Chat.ID
+	}
+	return bb.cfg.Telegram.AllowedUserID
+}
+
 func (bb *BridgeBot) handleCallback(ctx context.Context, cb *models.CallbackQuery) {
 	data := cb.Data
+	cbChatID := bb.getCallbackChatID(cb)
 
 	// Handle approvals
 	if strings.HasPrefix(data, "approve:") || strings.HasPrefix(data, "deny:") {
@@ -878,7 +1235,7 @@ func (bb *BridgeBot) handleCallback(ctx context.Context, cb *models.CallbackQuer
 		if cb.Message.Message != nil {
 			msgID = cb.Message.Message.ID
 		}
-		_ = bb.approvals.HandleCallback(ctx, cb.ID, data, msgID)
+		_ = bb.approvals.HandleCallback(ctx, cb.ID, data, cbChatID, msgID)
 		return
 	}
 
@@ -894,7 +1251,7 @@ func (bb *BridgeBot) handleCallback(ctx context.Context, cb *models.CallbackQuer
 			msgID = cb.Message.Message.ID
 		}
 		_, _ = bb.b.EditMessageText(ctx, &bot.EditMessageTextParams{
-			ChatID:    bb.cfg.Telegram.AllowedUserID,
+			ChatID:    cbChatID,
 			MessageID: msgID,
 			Text:      fmt.Sprintf("✔ Switched model to <code>%s</code> for project <b>%s</b>.", formatter.EscapeHTML(modelID), formatter.EscapeHTML(bb.curProject)),
 			ParseMode: models.ParseModeHTML,
@@ -916,7 +1273,7 @@ func (bb *BridgeBot) handleCallback(ctx context.Context, cb *models.CallbackQuer
 			msgID = cb.Message.Message.ID
 		}
 		_, _ = bb.b.EditMessageText(ctx, &bot.EditMessageTextParams{
-			ChatID:    bb.cfg.Telegram.AllowedUserID,
+			ChatID:    cbChatID,
 			MessageID: msgID,
 			Text:      "⚡ <b>Interrupted running task. Executing this instruction now!</b>",
 			ParseMode: models.ParseModeHTML,
@@ -943,7 +1300,7 @@ func (bb *BridgeBot) handleCallback(ctx context.Context, cb *models.CallbackQuer
 			msgID = cb.Message.Message.ID
 		}
 		_, _ = bb.b.EditMessageText(ctx, &bot.EditMessageTextParams{
-			ChatID:    bb.cfg.Telegram.AllowedUserID,
+			ChatID:    cbChatID,
 			MessageID: msgID,
 			Text:      "❌ <i>Instruction cancelled.</i>",
 			ParseMode: models.ParseModeHTML,
@@ -954,25 +1311,16 @@ func (bb *BridgeBot) handleCallback(ctx context.Context, cb *models.CallbackQuer
 	}
 }
 
-func (bb *BridgeBot) downloadAndQueueMedia(ctx context.Context, fileID, filename, caption string, isVoice bool) {
-	pCfg := bb.cfg.Projects[bb.curProject]
+func (bb *BridgeBot) downloadToInbox(ctx context.Context, projectPath, fileID, filename string) (*media.SavedFile, error) {
 	fileObj, err := bb.b.GetFile(ctx, &bot.GetFileParams{FileID: fileID})
 	if err != nil {
-		_, _ = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: bb.cfg.Telegram.AllowedUserID,
-			Text:   fmt.Sprintf("❌ Could not get file details: %v", err),
-		})
-		return
+		return nil, fmt.Errorf("could not get file details: %w", err)
 	}
 
 	downloadURL := bb.b.FileDownloadLink(fileObj)
 	resp, err := http.Get(downloadURL)
 	if err != nil {
-		_, _ = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: bb.cfg.Telegram.AllowedUserID,
-			Text:   fmt.Sprintf("❌ Download failed: %v", err),
-		})
-		return
+		return nil, fmt.Errorf("download failed: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -981,28 +1329,41 @@ func (bb *BridgeBot) downloadAndQueueMedia(ctx context.Context, fileID, filename
 		maxBytes = 20 * 1024 * 1024
 	}
 
-	saved, err := media.SaveInboxFile(pCfg.Path, filename, io.LimitReader(resp.Body, maxBytes+1))
+	saved, err := media.SaveInboxFile(projectPath, filename, io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		_, _ = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: bb.cfg.Telegram.AllowedUserID,
-			Text:   fmt.Sprintf("❌ Error saving file to inbox: %v", err),
-		})
-		return
+		return nil, fmt.Errorf("error saving file to inbox: %w", err)
 	}
 
 	if saved.Size > maxBytes {
 		_ = os.Remove(saved.Path)
+		return nil, fmt.Errorf("file exceeds the %d MB download limit", bb.cfg.Limits.MaxFileSizeMB)
+	}
+
+	return saved, nil
+}
+
+func (bb *BridgeBot) downloadAndQueueMedia(ctx context.Context, chatID, senderID int64, batchKey, promptPrefix, fileID, filename, caption string, isVoice bool) {
+	if chatID == 0 {
+		chatID = bb.cfg.Telegram.AllowedUserID
+	}
+	pCfg := bb.cfg.Projects[bb.curProject]
+	saved, err := bb.downloadToInbox(ctx, pCfg.Path, fileID, filename)
+	if err != nil {
 		_, _ = bb.b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: bb.cfg.Telegram.AllowedUserID,
-			Text:   fmt.Sprintf("❌ File exceeds the %d MB download limit.", bb.cfg.Limits.MaxFileSizeMB),
+			ChatID: chatID,
+			Text:   fmt.Sprintf("❌ %v", err),
 		})
 		return
 	}
 
 	saved.IsVoice = isVoice
 
-	// Add to album batcher
-	bb.batcher.Add(*saved, caption)
+	bb.batcher.AddForBatch(batchKey, media.BatchMeta{
+		ChatID:       chatID,
+		SenderID:     senderID,
+		PromptPrefix: promptPrefix,
+		Caption:      caption,
+	}, *saved)
 }
 
 type ExtractedImage struct {
@@ -1059,9 +1420,12 @@ func extractImages(text, baseDir string) ([]ExtractedImage, string) {
 	return images, cleaned
 }
 
-func (bb *BridgeBot) dispatchImages(ctx context.Context, images []ExtractedImage) {
+func (bb *BridgeBot) dispatchImages(ctx context.Context, targetChat int64, images []ExtractedImage) {
 	if len(images) == 0 {
 		return
+	}
+	if targetChat == 0 {
+		targetChat = bb.cfg.Telegram.AllowedUserID
 	}
 
 	if len(images) == 1 {
@@ -1074,7 +1438,7 @@ func (bb *BridgeBot) dispatchImages(ctx context.Context, images []ExtractedImage
 		defer f.Close()
 
 		_, err = bb.b.SendPhoto(ctx, &bot.SendPhotoParams{
-			ChatID:  bb.cfg.Telegram.AllowedUserID,
+			ChatID:  targetChat,
 			Photo:   &models.InputFileUpload{Filename: filepath.Base(img.Path), Data: f},
 			Caption: img.Caption,
 		})
@@ -1099,7 +1463,7 @@ func (bb *BridgeBot) dispatchImages(ctx context.Context, images []ExtractedImage
 				continue
 			}
 			_, _ = bb.b.SendPhoto(ctx, &bot.SendPhotoParams{
-				ChatID:  bb.cfg.Telegram.AllowedUserID,
+				ChatID:  targetChat,
 				Photo:   &models.InputFileUpload{Filename: filepath.Base(img.Path), Data: f},
 				Caption: img.Caption,
 			})
@@ -1126,7 +1490,7 @@ func (bb *BridgeBot) dispatchImages(ctx context.Context, images []ExtractedImage
 
 		if len(mediaList) > 0 {
 			_, err := bb.b.SendMediaGroup(ctx, &bot.SendMediaGroupParams{
-				ChatID: bb.cfg.Telegram.AllowedUserID,
+				ChatID: targetChat,
 				Media:  mediaList,
 			})
 			if err != nil {

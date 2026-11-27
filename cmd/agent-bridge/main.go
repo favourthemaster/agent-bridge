@@ -200,6 +200,14 @@ func main() {
 					MessageID:  res.MessageID,
 				}, err
 			},
+			SubmitForChatFn: func(chatID, userID int64, text, filesJSON string) (telegram.EnqueueResult, error) {
+				res, err := queueMgr.SubmitForChat(chatID, userID, text, filesJSON)
+				return telegram.EnqueueResult{
+					Queued:     res.Queued,
+					AheadCount: res.AheadCount,
+					MessageID:  res.MessageID,
+				}, err
+			},
 			DrainNextFn: func() (*db.QueueItem, error) {
 				return queueMgr.DrainNext()
 			},
