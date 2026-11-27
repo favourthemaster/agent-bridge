@@ -40,6 +40,7 @@ type BridgeBot struct {
 	outboxWatcher *media.OutboxWatcher
 	batcher       *media.AlbumBatcher
 
+	botID       int64
 	botUsername string
 
 	curProject   string
@@ -241,11 +242,16 @@ func (bb *BridgeBot) setActiveChatID(chatID int64) {
 }
 
 func (bb *BridgeBot) Start(ctx context.Context) error {
-	if me, err := bb.b.GetMe(ctx); err == nil && me != nil && me.Username != "" {
+	if me, err := bb.b.GetMe(ctx); err == nil && me != nil {
 		bb.mu.Lock()
-		bb.botUsername = me.Username
+		bb.botID = me.ID
+		if me.Username != "" {
+			bb.botUsername = me.Username
+		}
 		bb.mu.Unlock()
-		bb.commands.SetBotUsername(me.Username)
+		if me.Username != "" {
+			bb.commands.SetBotUsername(me.Username)
+		}
 	}
 
 	// Register commands in Telegram menu
@@ -264,17 +270,7 @@ func (bb *BridgeBot) Start(ctx context.Context) error {
 	_ = bb.runner.Start(pCfg.Path, bb.curSession.Model, bb.curSession.ConversationID)
 
 	// Auto-drain any pending queue items from previous run
-	go func() {
-		time.Sleep(1 * time.Second)
-		item, err := bb.queue.DrainNext()
-		if err != nil {
-			log.Printf("[BridgeBot] Error draining queue on startup: %v", err)
-		} else if item != nil {
-			log.Printf("[BridgeBot] Startup: drained queued item %d: %q", item.ID, item.Text)
-			bb.setActiveChatID(item.ChatID)
-			bb.startTurnUI()
-		}
-	}()
+	go bb.drainNextQueuedAfter(1*time.Second, "Startup")
 
 	bb.b.Start(ctx)
 	return nil
@@ -490,10 +486,124 @@ func (bb *BridgeBot) handleUpdate(ctx context.Context, b *bot.Bot, update *model
 	}
 }
 
+// SilentReplyToken instructs the bridge to suppress sending any Telegram output for the turn.
+const SilentReplyToken = "[[NO_REPLY]]"
+
+var silentReplyTokens = []string{
+	SilentReplyToken,
+	"[NO_REPLY]",
+	"NO_REPLY",
+}
+
+func normalizeSilentCandidate(text string) string {
+	trimmed := strings.TrimSpace(text)
+	return strings.Trim(trimmed, "`")
+}
+
+func isSilentReply(text string) bool {
+	upper := strings.ToUpper(normalizeSilentCandidate(text))
+	if upper == "" {
+		return false
+	}
+	for _, tok := range silentReplyTokens {
+		if upper == tok {
+			return true
+		}
+	}
+	return false
+}
+
+func isPotentialSilentReplyPrefix(text string) bool {
+	upper := strings.ToUpper(normalizeSilentCandidate(text))
+	if upper == "" {
+		return true
+	}
+	for _, tok := range silentReplyTokens {
+		if strings.HasPrefix(tok, upper) {
+			return true
+		}
+	}
+	return false
+}
+
+func (bb *BridgeBot) getBotID() int64 {
+	bb.mu.Lock()
+	defer bb.mu.Unlock()
+	return bb.botID
+}
+
 func (bb *BridgeBot) getBotUsername() string {
 	bb.mu.Lock()
 	defer bb.mu.Unlock()
 	return bb.botUsername
+}
+
+func isUsernameChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func containsBotMention(text, botUsername string) bool {
+	if botUsername == "" || text == "" {
+		return false
+	}
+	needle := "@" + strings.ToLower(botUsername)
+	lower := strings.ToLower(text)
+	offset := 0
+	for {
+		idx := strings.Index(lower[offset:], needle)
+		if idx == -1 {
+			return false
+		}
+		absIdx := offset + idx
+		endIdx := absIdx + len(needle)
+		beforeOK := absIdx == 0 || !isUsernameChar(lower[absIdx-1])
+		afterOK := endIdx == len(lower) || !isUsernameChar(lower[endIdx])
+		if beforeOK && afterOK {
+			return true
+		}
+		offset = absIdx + len(needle)
+	}
+}
+
+func messageMentionsBot(msg *models.Message, botUsername string) bool {
+	if msg == nil {
+		return false
+	}
+	return containsBotMention(msg.Text, botUsername) || containsBotMention(msg.Caption, botUsername)
+}
+
+func isReplyToBotMessage(reply *models.Message, botID int64, botUsername string) bool {
+	if reply == nil || reply.From == nil {
+		return false
+	}
+	if botID != 0 && reply.From.ID == botID {
+		return true
+	}
+	return botUsername != "" && strings.EqualFold(reply.From.Username, botUsername)
+}
+
+func yesNo(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
+}
+
+func isUntaggedGroupPrompt(prompt string) bool {
+	return strings.Contains(prompt, "[Group: ") &&
+		strings.Contains(prompt, "| Tagged: no |") &&
+		strings.Contains(prompt, "| ReplyToBot: no]")
+}
+
+func groupReplyPolicyHint(botUsername string) string {
+	botRef := "you"
+	if botUsername != "" {
+		botRef = "@" + botUsername
+	}
+	return fmt.Sprintf(
+		"[Group policy: Reply only when %s is tagged, this replies to your message, or your response is genuinely needed—and NEVER when told not to reply. Otherwise, output exactly %s and nothing else (no tools, no commentary) to stay silent.]",
+		botRef, SilentReplyToken,
+	)
 }
 
 func isCommandForOtherBot(text, botUsername string) bool {
@@ -574,7 +684,18 @@ func (bb *BridgeBot) buildMessagePrefix(ctx context.Context, msg *models.Message
 			groupName = fmt.Sprintf("group_%d", msg.Chat.ID)
 		}
 		senderLabel := formatTelegramUser(msg.From, msg.SenderChat)
-		sections = append(sections, fmt.Sprintf("[Group: %q | From: %s]", groupName, senderLabel))
+		botUsername := bb.getBotUsername()
+		botID := bb.getBotID()
+		tagged := messageMentionsBot(msg, botUsername)
+		replyToBot := isReplyToBotMessage(msg.ReplyToMessage, botID, botUsername)
+
+		header := fmt.Sprintf("[Group: %q | From: %s", groupName, senderLabel)
+		if botUsername != "" {
+			header += fmt.Sprintf(" | Bot: @%s", botUsername)
+		}
+		header += fmt.Sprintf(" | Tagged: %s | ReplyToBot: %s]", yesNo(tagged), yesNo(replyToBot))
+		sections = append(sections, header)
+		sections = append(sections, groupReplyPolicyHint(botUsername))
 	}
 
 	if msg.ReplyToMessage != nil {
@@ -709,6 +830,9 @@ func (bb *BridgeBot) submitInstructionForChat(chatID, userID int64, text string)
 	}
 
 	if res.Queued {
+		if isUntaggedGroupPrompt(text) {
+			return
+		}
 		var kb *models.InlineKeyboardMarkup
 		if res.MessageID > 0 {
 			kb = &models.InlineKeyboardMarkup{
@@ -731,11 +855,35 @@ func (bb *BridgeBot) submitInstructionForChat(chatID, userID int64, text string)
 	}
 
 	// Started directly: set active chat and setup activity card & typing indicator
+	bb.startTurnForPrompt(chatID, text)
+}
+
+func (bb *BridgeBot) startTurnForPrompt(chatID int64, prompt string) {
 	bb.setActiveChatID(chatID)
-	bb.startTurnUI()
+	bb.startTurnUIWithTyping(!isUntaggedGroupPrompt(prompt))
+}
+
+func (bb *BridgeBot) drainNextQueuedAfter(delay time.Duration, label string) {
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if bb.queue == nil {
+		return
+	}
+	item, err := bb.queue.DrainNext()
+	if err != nil {
+		log.Printf("[BridgeBot] Error draining queue (%s): %v", label, err)
+	} else if item != nil {
+		log.Printf("[BridgeBot] %s: drained queued item %d: %q", label, item.ID, item.Text)
+		bb.startTurnForPrompt(item.ChatID, item.Text)
+	}
 }
 
 func (bb *BridgeBot) startTurnUI() {
+	bb.startTurnUIWithTyping(true)
+}
+
+func (bb *BridgeBot) startTurnUIWithTyping(startTyping bool) {
 	targetChat := bb.getActiveChatID()
 
 	bb.streamMu.Lock()
@@ -771,7 +919,9 @@ func (bb *BridgeBot) startTurnUI() {
 	})
 	bb.mu.Unlock()
 
-	bb.actionTicker.StartInChat(targetChat)
+	if startTyping && bb.actionTicker != nil {
+		bb.actionTicker.StartInChat(targetChat)
+	}
 
 	// Task running longer than 10 minutes notice (repeats every 10 min, silent)
 	go func() {
@@ -873,14 +1023,18 @@ func (bb *BridgeBot) flushStreamEditLocked() {
 	if !bb.streamDirty {
 		return
 	}
-	bb.streamDirty = false
-	bb.streamLastEdit = time.Now()
 
 	raw := bb.streamBuf.String()
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return
 	}
+	if bb.streamMessageID == 0 && isPotentialSilentReplyPrefix(trimmed) {
+		return
+	}
+
+	bb.streamDirty = false
+	bb.streamLastEdit = time.Now()
 
 	safe := bb.redactor.Redact(raw)
 	display := safe
@@ -939,6 +1093,9 @@ func (bb *BridgeBot) handleRunnerEvent(ev parser.ParsedEvent) {
 		bb.handleStreamChunk(ev.Text)
 
 	case parser.EventToolStart:
+		if bb.actionTicker != nil {
+			bb.actionTicker.StartInChat(targetChat)
+		}
 		bb.mu.Lock()
 		if bb.activeCard != nil {
 			bb.activeCard.AddOrUpdateStep(ev.ID, ev.Text, activity.StepRunning, 0, 0, "")
@@ -981,7 +1138,9 @@ func (bb *BridgeBot) handleRunnerEvent(ev parser.ParsedEvent) {
 			return
 		}
 
-		bb.actionTicker.Stop()
+		if bb.actionTicker != nil {
+			bb.actionTicker.Stop()
+		}
 		bb.mu.Lock()
 		deb := bb.cardDebouncer
 		bb.mu.Unlock()
@@ -998,7 +1157,9 @@ func (bb *BridgeBot) handleRunnerEvent(ev parser.ParsedEvent) {
 		bb.finishTurn(ev.Text, ev.Thinking)
 
 	case parser.EventError:
-		bb.actionTicker.Stop()
+		if bb.actionTicker != nil {
+			bb.actionTicker.Stop()
+		}
 		bb.streamMu.Lock()
 		if bb.streamTimer != nil {
 			bb.streamTimer.Stop()
@@ -1033,22 +1194,14 @@ func (bb *BridgeBot) handleRunnerEvent(ev parser.ParsedEvent) {
 		})
 
 		// Drain next waiting message so queue does not deadlock
-		go func() {
-			time.Sleep(300 * time.Millisecond)
-			item, err := bb.queue.DrainNext()
-			if err != nil {
-				log.Printf("[BridgeBot] Error draining queue after runner error: %v", err)
-			} else if item != nil {
-				log.Printf("[BridgeBot] Drained queued item %d: %q", item.ID, item.Text)
-				bb.setActiveChatID(item.ChatID)
-				bb.startTurnUI()
-			}
-		}()
+		go bb.drainNextQueuedAfter(300*time.Millisecond, "RunnerError")
 	}
 }
 
 func (bb *BridgeBot) finishTurn(finalText, thinking string) {
-	bb.actionTicker.Stop()
+	if bb.actionTicker != nil {
+		bb.actionTicker.Stop()
+	}
 
 	targetChat := bb.getActiveChatID()
 
@@ -1077,6 +1230,20 @@ func (bb *BridgeBot) finishTurn(finalText, thinking string) {
 	bb.streamBuf.Reset()
 	bb.streamDirty = false
 	bb.streamMu.Unlock()
+
+	if isSilentReply(finalText) {
+		log.Printf("[BridgeBot] finishTurn: chat=%d suppressed silent reply", targetChat)
+		if streamMsgID > 0 && bb.b != nil {
+			delCtx, delCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = bb.b.DeleteMessage(delCtx, &bot.DeleteMessageParams{
+				ChatID:    targetChat,
+				MessageID: streamMsgID,
+			})
+			delCancel()
+		}
+		go bb.drainNextQueuedAfter(300*time.Millisecond, "SilentTurn")
+		return
+	}
 
 	// Prepare outbound message
 	rawAnswer := strings.TrimSpace(finalText)
@@ -1205,17 +1372,7 @@ func (bb *BridgeBot) finishTurn(finalText, thinking string) {
 	}
 
 	// Drain next message from queue if waiting
-	go func() {
-		time.Sleep(300 * time.Millisecond)
-		item, err := bb.queue.DrainNext()
-		if err != nil {
-			log.Printf("[BridgeBot] Error draining queue: %v", err)
-		} else if item != nil {
-			log.Printf("[BridgeBot] Drained queued item %d: %q", item.ID, item.Text)
-			bb.setActiveChatID(item.ChatID)
-			bb.startTurnUI()
-		}
-	}()
+	go bb.drainNextQueuedAfter(300*time.Millisecond, "FinishTurn")
 }
 
 func (bb *BridgeBot) getCallbackChatID(cb *models.CallbackQuery) int64 {
